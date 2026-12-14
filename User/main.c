@@ -9,13 +9,15 @@
   *     K2    ：PC13，1K 串联 + 4.7K 下拉 + 104 滤波，按下为高电平
   *     蜂鸣器：PA8 -> 1K -> NPN 三极管，高电平导通
   *
-  *  中断配置（本次新增）
-  *     SysTick         1ms 中断     -> g_tick_ms 毫秒计数，供延时和消抖使用
+  *  中断配置
+  *     SysTick         1ms  中断    -> g_tick_ms 毫秒计数，只用于按键消抖
   *     PA0  -> EXTI0   上升沿触发   -> EXTI0_IRQHandler
   *     PC13 -> EXTI13  上升沿触发   -> EXTI15_10_IRQHandler（13 号线共用 10~15 通道）
+  *     TIM2 更新中断   10ms 一次    -> TIM2_IRQHandler，负责 SOS 节拍和七彩灯换色
   *
-  *  中断服务函数里只做两件事：清中断标志、置按键事件标志；SOS 播放和换色等耗时动作
-  *  全部放回主循环执行，保证中断进出快，不会影响其他中断。
+  *  TIM2 计 7200 * 100 个时钟 = 10ms 进一次中断；中断里推进 SOS 一步，
+  *  累计 100 次（100 * 10ms = 1s）换一种颜色。主循环因此不再需要任何延时，
+  *  只剩“看按键事件标志”，所有节拍都由硬件定时器中断提供。
   *
   *  SOS 时间：摩尔斯标准单位 100ms
   *     短音 · = 1 单位（100ms）
@@ -48,9 +50,9 @@
 #define BEEP_PIN        GPIO_Pin_8
 
 /* ---------------- 时间参数 ---------------- */
-#define SCAN_TIME_MS    10u         /* 主循环节拍 10ms */
+#define TICK_MS         10u         /* TIM2 中断周期 10ms */
 #define KEY_DEBOUNCE_MS 20u         /* 按键消抖窗口 20ms，窗口内的重复边沿忽略 */
-#define COLOR_TIME_MS   1000u       /* 七彩灯换色间隔 1s */
+#define COLOR_TICKS     (1000u / TICK_MS)   /* 100 次 * 10ms = 1s 换一色 */
 
 #define SOS_UNIT_MS     100u        /* 摩尔斯码标准单位 */
 #define SOS_SHORT_MS    (1u * SOS_UNIT_MS)              /* 短音 · 100ms */
@@ -108,33 +110,22 @@ static volatile uint8_t s_key2_flag = 0;
 static volatile uint32_t s_key1_last = 0;
 static volatile uint32_t s_key2_last = 0;
 
-static uint8_t  s_led_on   = 0;         /* 灯是否点亮 */
-static uint8_t  s_color    = 0;         /* 当前颜色编号 */
-static uint32_t s_color_ms = 0;         /* 换色计时基准 */
+static volatile uint8_t  s_led_on      = 0; /* 灯是否点亮 */
+static volatile uint8_t  s_color       = 0; /* 当前颜色编号 */
+static volatile uint8_t  s_color_dirty = 0; /* 1 = 需要立刻刷新一次当前颜色 */
+static volatile uint16_t s_color_cnt   = 0; /* 换色计数，在 TIM2 中断里累加 */
+static volatile uint8_t  s_sos_req     = 0; /* 1 = 主循环请求播放 SOS */
 
-static uint8_t  s_sos_playing = 0;      /* 是否正在播放 SOS */
-static uint8_t  s_sos_index   = 0;      /* 当前播放到第几步 */
-static uint16_t s_sos_left    = 0;      /* 当前步剩余时间 */
+static uint8_t  s_sos_playing = 0;          /* 是否正在播放 SOS */
+static uint8_t  s_sos_index   = 0;          /* 当前播放到第几步 */
+static uint16_t s_sos_left    = 0;          /* 当前步剩余时间 */
 
 /**
-  * @brief  SysTick 中断：1ms 一次，只累加毫秒计数
+  * @brief  SysTick 中断：1ms 一次，只累加毫秒计数，给按键消抖当时间基准
   */
 void SysTick_Handler(void)
 {
 	g_tick_ms++;
-}
-
-/**
-  * @brief  基于毫秒中断的延时（非阻塞硬件定时器，主循环里使用）
-  */
-static void Delay_ms(uint32_t ms)
-{
-	uint32_t start = g_tick_ms;
-
-	/* 无符号减法可自然处理计数器回绕 */
-	while ((g_tick_ms - start) < ms)
-	{
-	}
 }
 
 /**
@@ -255,7 +246,7 @@ static void SOS_Start(void)
 }
 
 /**
-  * @brief  SOS 播放推进，每 tick_ms（10ms）调用一次
+  * @brief  SOS 播放推进，每 tick_ms（10ms）调用一次，由 TIM2 中断驱动
   */
 static void SOS_Tick(uint16_t tick_ms)
 {
@@ -343,6 +334,32 @@ static void KEY_EXTI_Init(void)
 }
 
 /**
+  * @brief  TIM2 初始化：10ms 一次更新中断，作为 SOS 和换色的节拍
+  *         72MHz / 7200 = 10kHz，再计 100 个数 -> 100Hz -> 10ms
+  */
+static void TIM2_Init(void)
+{
+	RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
+
+	TIM2->PSC  = 7199u;
+	TIM2->ARR  = 99u;
+	TIM2->EGR  = TIM_EGR_UG;        /* 立即把 PSC/ARR 装入，从第一个周期就对 */
+	TIM2->SR   = (uint16_t)~TIM_SR_UIF;
+	TIM2->DIER = TIM_DIER_UIE;      /* 允许更新中断 */
+	TIM2->CR1  = TIM_CR1_CEN;
+
+	{
+		NVIC_InitTypeDef NVIC_InitStructure;
+
+		NVIC_InitStructure.NVIC_IRQChannel                   = TIM2_IRQn;
+		NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 3;
+		NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 0;
+		NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
+		NVIC_Init(&NVIC_InitStructure);
+	}
+}
+
+/**
   * @brief  EXTI0 中断服务函数：K1（PA0）按下
   *         只清标志 + 置事件，耗时动作交给主循环
   */
@@ -379,6 +396,49 @@ void EXTI15_10_IRQHandler(void)
 	}
 }
 
+/**
+  * @brief  TIM2 更新中断：10ms 一次
+  *         推进 SOS 一个节拍，并每 100 次（1s）换一种颜色
+  */
+void TIM2_IRQHandler(void)
+{
+	if (TIM2->SR & TIM_SR_UIF)
+	{
+		TIM2->SR = (uint16_t)~TIM_SR_UIF;       /* 清更新中断标志 */
+
+		/* ---- 主循环来的 SOS 请求，在这里真正开始播放 ---- */
+		if (s_sos_req)
+		{
+			s_sos_req = 0;
+			SOS_Start();
+		}
+
+		/* ---- SOS 节拍推进 ---- */
+		SOS_Tick(TICK_MS);
+
+		/* ---- 七彩灯：先处理“刚点亮”的立即刷新，再按 1s 换色 ---- */
+		if (s_led_on)
+		{
+			if (s_color_dirty)
+			{
+				s_color_dirty = 0;
+				s_color_cnt   = 0;
+				RGB_SetColor(s_rainbow[s_color].r, s_rainbow[s_color].g, s_rainbow[s_color].b);
+			}
+			else if (++s_color_cnt >= COLOR_TICKS)
+			{
+				s_color_cnt = 0;
+				s_color = (uint8_t)((s_color + 1u) % 7u);
+				RGB_SetColor(s_rainbow[s_color].r, s_rainbow[s_color].g, s_rainbow[s_color].b);
+			}
+		}
+		else
+		{
+			s_color_cnt = 0;
+		}
+	}
+}
+
 int main(void)
 {
 	/* 先启动 1ms SysTick 时基，后面的中断才能用上 g_tick_ms */
@@ -387,51 +447,35 @@ int main(void)
 	RGB_Init();
 	KEY_EXTI_Init();
 	BEEP_Init();
+	TIM2_Init();            /* 10ms 节拍中断，最后开，避免初始化期间进中断 */
 
 	RGB_Off();              /* 上电先熄灭、蜂鸣器不响 */
 	BEEP_Set(0);
 
 	while (1)
 	{
-		/* ---- K1 事件：播放一次 SOS ---- */
+		/* ---- K1 事件：请求播放一次 SOS，节拍由 TIM2 中断推进 ---- */
 		if (s_key1_flag)
 		{
 			s_key1_flag = 0;
-			SOS_Start();
+			s_sos_req   = 1;
 		}
 
 		/* ---- K2 事件：开/关七彩灯 ---- */
 		if (s_key2_flag)
 		{
 			s_key2_flag = 0;
-			s_led_on = !s_led_on;
+			s_led_on = (uint8_t)!s_led_on;
 
 			if (s_led_on)
 			{
-				s_color_ms = g_tick_ms;
-				RGB_SetColor(s_rainbow[s_color].r, s_rainbow[s_color].g, s_rainbow[s_color].b);
+				s_color_dirty = 1;      /* 让 TIM2 中断立刻刷出当前颜色 */
 			}
 			else
 			{
 				RGB_Off();
 			}
 		}
-
-		/* ---- SOS 播放推进 ---- */
-		SOS_Tick(SCAN_TIME_MS);
-
-		/* ---- 七彩灯计时换色 ---- */
-		if (s_led_on)
-		{
-			if ((g_tick_ms - s_color_ms) >= COLOR_TIME_MS)
-			{
-				s_color_ms = g_tick_ms;
-				s_color    = (uint8_t)((s_color + 1u) % 7u);
-				RGB_SetColor(s_rainbow[s_color].r, s_rainbow[s_color].g, s_rainbow[s_color].b);
-			}
-		}
-
-		Delay_ms(SCAN_TIME_MS);
 	}
 }
 
