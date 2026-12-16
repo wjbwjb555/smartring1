@@ -1,18 +1,21 @@
 #include "stm32f10x.h"
 
 /**
-  * @brief  野火指南者：DHT11 采温湿度 + USART1 上传串口助手
+  * @brief  野火指南者：DHT11/DHT22 采温湿度 + USART1 上传串口助手
   *
   *  硬件连接（依据《野火_指南者原理图》）：
-  *     温湿度：DHT11 DATA = PE6（U16 座，10K 上拉）
+  *     温湿度：DHT11/DHT22 DATA = PE6（U16 座，10K 上拉）
   *     串口  ：PA9=USART1_TX、PA10=USART1_RX 接 CH340G，115200 / 8N1
   *     RGB 灯：PB5=R、PB0=G、PB1=B，共阳极，低电平点亮
   *     蜂鸣器：PA8 -> 1K -> NPN 三极管，高电平导通发声
   *
   *  上位机串口助手（115200，8 位数据，无校验，1 停止位）每秒收到一行：
   *     Temp: 25.0 C  Humi: 60.0 %RH
-  *  传感器未接或读失败时输出：
-  *     DHT11 read error, code=N
+  *  读取失败时输出错误码和原始 5 字节：
+  *     DHT read error, code=N RAW: xx xx xx xx xx
+  *
+  *  自动识别数据格式：DHT11（整数+小数各 1 字节）或 DHT22/AM2302（16 位 /10）
+  *  读位方式改为测量高电平持续时间：26~28us 为 0，70us 为 1，比固定 40us 采样更稳
   *
   *  保留原串口控制命令（发一个字符，板子回显同一个字符）：
   *     '0' 灯灭   '1' 白光常亮   '2' 七色循环   '3' 蜂鸣器响   '4' 蜂鸣器停
@@ -32,10 +35,10 @@
 #define BEEP_PORT       GPIOA
 #define BEEP_PIN        GPIO_Pin_8
 
-/* ---------------- DHT11 温湿度 ---------------- */
-#define DHT11_PORT      GPIOE
-#define DHT11_PIN       GPIO_Pin_6
-#define DHT11_READ_MS   1000u       /* 每秒采样并上报一次（DHT11 两次采样间隔 >= 1s） */
+/* ---------------- DHT 温湿度 ---------------- */
+#define DHT_PORT        GPIOE
+#define DHT_PIN         GPIO_Pin_6
+#define DHT_READ_MS     1000u       /* 每秒采样并上报一次（DHT11 两次采样间隔 >= 1s） */
 
 /* ---------------- 时间参数 ---------------- */
 #define COLOR_MS        500u        /* 七色灯每种颜色停 500ms */
@@ -52,6 +55,12 @@ typedef struct
 	uint8_t g;
 	uint8_t b;
 } RGB_Color;
+
+typedef struct
+{
+	uint16_t humi_x10;          /* 湿度 ×10，例如 456 表示 45.6 %RH */
+	int16_t  temp_x10;          /* 温度 ×10，例如 234 表示 23.4 C，可负 */
+} DHT_Data;
 
 /* 颜色表：红、橙、黄、绿、青、蓝、紫 */
 static const RGB_Color s_rainbow[7] =
@@ -88,7 +97,7 @@ void SysTick_Handler(void)
 /* ==================== 微秒延时（DWT 周期计数器） ==================== */
 
 /**
-  * @brief  使能 DWT 周期计数器，作为微秒级延时基准
+  * @brief  使能 DWT 周期计数器，作为微秒级计时基准
   */
 static void Delay_Init(void)
 {
@@ -121,58 +130,58 @@ static void Delay_ms(uint32_t ms)
 	}
 }
 
-/* ==================== DHT11 驱动（PE6） ==================== */
+/* ==================== DHT11/DHT22 驱动（PE6） ==================== */
 
 /**
   * @brief  PE6 切为推挽输出，用于主机拉低启动
   */
-static void DHT11_IO_Out(void)
+static void DHT_IO_Out(void)
 {
 	GPIO_InitTypeDef GPIO_InitStructure;
 
-	GPIO_InitStructure.GPIO_Pin   = DHT11_PIN;
+	GPIO_InitStructure.GPIO_Pin   = DHT_PIN;
 	GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_Out_PP;
 	GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-	GPIO_Init(DHT11_PORT, &GPIO_InitStructure);
+	GPIO_Init(DHT_PORT, &GPIO_InitStructure);
 }
 
 /**
   * @brief  PE6 切为上拉输入，释放总线并读取传感器
   */
-static void DHT11_IO_In(void)
+static void DHT_IO_In(void)
 {
 	GPIO_InitTypeDef GPIO_InitStructure;
 
-	GPIO_InitStructure.GPIO_Pin   = DHT11_PIN;
+	GPIO_InitStructure.GPIO_Pin   = DHT_PIN;
 	GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_IPU;
 	GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-	GPIO_Init(DHT11_PORT, &GPIO_InitStructure);
+	GPIO_Init(DHT_PORT, &GPIO_InitStructure);
 }
 
 /**
-  * @brief  DHT11 初始化：开 GPIOE 时钟，总线空闲为上拉输入
+  * @brief  DHT 初始化：开 GPIOE 时钟，总线空闲为上拉输入
   */
-static void DHT11_Init(void)
+static void DHT_Init(void)
 {
 	RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE, ENABLE);
 
-	GPIO_SetBits(DHT11_PORT, DHT11_PIN);
-	DHT11_IO_In();
+	GPIO_SetBits(DHT_PORT, DHT_PIN);
+	DHT_IO_In();
 
 	Delay_ms(1000u);            /* 等传感器上电稳定，约 1s */
 }
 
 /**
-  * @brief  等引脚变成指定电平，超时返回 1
-  * @param  level      : 希望等待“离开”的电平（0 低 / 1 高）
+  * @brief  等引脚离开指定电平，超时返回 1
+  * @param  level      : 等待离开的电平（0 低 / 1 高）
   * @param  timeout_us : 超时时间（微秒）
   */
-static uint8_t DHT11_WaitLevel(uint8_t level, uint32_t timeout_us)
+static uint8_t DHT_WaitLevel(uint8_t level, uint32_t timeout_us)
 {
 	uint32_t start = DWT_CYCCNT;
 	uint32_t ticks = timeout_us * (SystemCoreClock / 1000000u);
 
-	while (GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN) == level)
+	while (GPIO_ReadInputDataBit(DHT_PORT, DHT_PIN) == level)
 	{
 		if ((DWT_CYCCNT - start) > ticks)
 		{
@@ -184,70 +193,85 @@ static uint8_t DHT11_WaitLevel(uint8_t level, uint32_t timeout_us)
 }
 
 /**
-  * @brief  读一次 DHT11 的 40 位数据
-  * @param  humi_int / humi_dec : 湿度整数、小数
-  * @param  temp_int / temp_dec : 温度整数、小数
-  * @retval 0 成功；非 0 失败（1 无响应，2/3 响应异常，4/5 数据位超时，6 校验错）
+  * @brief  读一次 DHT 的 40 位数据并解析
+  * @param  data : 解析后的温湿度（×10）
+  * @param  raw  : 原始 5 字节，出错时方便串口打印排查
+  * @retval 0 成功；非 0 失败（1 无响应，2/3 响应异常，4/5 数据位超时，6 校验错，7 全 0，8 数值超范围）
   */
-static uint8_t DHT11_Read(uint8_t *humi_int, uint8_t *humi_dec,
-                          uint8_t *temp_int, uint8_t *temp_dec)
+static uint8_t DHT_Read(DHT_Data *data, uint8_t raw[5])
 {
 	uint8_t buf[5] = {0};
 	uint8_t i;
 	uint8_t err = 0;
+	uint32_t rise_tick;
+	uint32_t high_ticks;
+	uint32_t high_limit;
+	uint16_t raw_h, raw_t;
+	int16_t  temp10;
 
-	/* 1. 主机拉低 20ms 再释放，唤醒 DHT11 */
-	DHT11_IO_Out();
-	GPIO_ResetBits(DHT11_PORT, DHT11_PIN);
+	/* 1. 主机拉低 20ms 再释放，唤醒传感器 */
+	DHT_IO_Out();
+	GPIO_ResetBits(DHT_PORT, DHT_PIN);
 	Delay_ms(20u);
-	GPIO_SetBits(DHT11_PORT, DHT11_PIN);
-	DHT11_IO_In();
+	GPIO_SetBits(DHT_PORT, DHT_PIN);
+	DHT_IO_In();
 
-	/* 读位时序约 4ms，期间关中断避免 SysTick/串口中断打乱采样 */
+	/* 读位时序约 4ms，期间关中断避免 SysTick/串口中断打乱测量 */
 	__disable_irq();
 
 	/* 2. 等传感器响应：先低 80us，再高 80us */
-	if (DHT11_WaitLevel(1u, 100u))
+	if (DHT_WaitLevel(1u, 100u))
 	{
 		err = 1u;
 	}
-	if ((err == 0u) && DHT11_WaitLevel(0u, 200u))
+	if ((err == 0u) && DHT_WaitLevel(0u, 200u))
 	{
 		err = 2u;
 	}
-	if ((err == 0u) && DHT11_WaitLevel(1u, 200u))
+	if ((err == 0u) && DHT_WaitLevel(1u, 200u))
 	{
 		err = 3u;
 	}
 
 	/* 3. 连续读 40 位：每 bit 先低 50us，再高 26~28us(0) 或 70us(1) */
+	high_limit = 45u * (SystemCoreClock / 1000000u);   /* 45us 判 0/1 的分界 */
+
 	if (err == 0u)
 	{
 		for (i = 0u; i < 40u; i++)
 		{
 			buf[i / 8u] <<= 1;
 
-			if (DHT11_WaitLevel(0u, 200u))      /* 等 50us 低电平结束 */
+			/* 等 50us 低电平结束（上升沿） */
+			if (DHT_WaitLevel(0u, 200u))
 			{
 				err = 4u;
 				break;
 			}
 
-			Delay_us(40u);                      /* 40us 处采样：高为 1，低为 0 */
-			if (GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN) == 1u)
+			/* 记录上升沿到下降沿的高电平宽度 */
+			rise_tick = DWT_CYCCNT;
+			if (DHT_WaitLevel(1u, 150u))
+			{
+				err = 5u;
+				break;
+			}
+			high_ticks = DWT_CYCCNT - rise_tick;
+
+			/* 高电平 > 45us 判为 1，否则为 0 */
+			if (high_ticks > high_limit)
 			{
 				buf[i / 8u] |= 1u;
-
-				if (DHT11_WaitLevel(1u, 150u))  /* 等 70us 高电平结束 */
-				{
-					err = 5u;
-					break;
-				}
 			}
 		}
 	}
 
 	__enable_irq();
+
+	for (i = 0u; i < 5u; i++)
+	{
+		raw[i] = buf[i];
+	}
 
 	if (err != 0u)
 	{
@@ -260,10 +284,38 @@ static uint8_t DHT11_Read(uint8_t *humi_int, uint8_t *humi_dec,
 		return 6u;
 	}
 
-	*humi_int = buf[0];
-	*humi_dec = buf[1];
-	*temp_int = buf[2];
-	*temp_dec = buf[3];
+	/* 全 0 帧（校验恰好也通过）视为读取失败 */
+	if ((buf[0] | buf[1] | buf[2] | buf[3] | buf[4]) == 0u)
+	{
+		return 7u;
+	}
+
+	/* 5. 自动识别 DHT11 和 DHT22/AM2302 的数据格式 */
+	if (buf[0] <= 100u && buf[1] <= 9u && buf[2] <= 60u && buf[3] <= 9u)
+	{
+		/* DHT11：湿度整数、湿度小数、温度整数、温度小数 */
+		data->humi_x10 = (uint16_t)buf[0] * 10u + (uint16_t)(buf[1] % 10u);
+		data->temp_x10 = (int16_t)((int16_t)buf[2] * 10 + (int16_t)(buf[3] % 10u));
+	}
+	else
+	{
+		/* DHT22：16 位湿度 /10，16 位温度 /10（最高位为符号位） */
+		raw_h = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+		raw_t = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+
+		if (raw_h > 1000u || (raw_t & 0x7FFFu) > 800u)
+		{
+			return 8u;
+		}
+
+		data->humi_x10 = raw_h;
+		temp10 = (int16_t)(raw_t & 0x7FFFu);
+		if (raw_t & 0x8000u)
+		{
+			temp10 = (int16_t)(-temp10);
+		}
+		data->temp_x10 = temp10;
+	}
 
 	return 0u;
 }
@@ -451,20 +503,68 @@ static void USART1_SendUInt(uint8_t val)
 }
 
 /**
+  * @brief  串口发 1 字节十六进制（两位）
+  */
+static void USART1_SendHexByte(uint8_t val)
+{
+	static const char hex[] = "0123456789ABCDEF";
+
+	USART1_SendChar(hex[(val >> 4) & 0x0Fu]);
+	USART1_SendChar(hex[val & 0x0Fu]);
+}
+
+/**
   * @brief  向串口助手输出一行温湿度
   */
-static void DHT11_Report(uint8_t humi_int, uint8_t humi_dec,
-                         uint8_t temp_int, uint8_t temp_dec)
+static void DHT_Report(const DHT_Data *data)
 {
+	uint16_t humi = data->humi_x10;
+	uint16_t temp;
+	uint8_t  neg = 0u;
+
+	if (data->temp_x10 < 0)
+	{
+		neg = 1u;
+		temp = (uint16_t)(-data->temp_x10);
+	}
+	else
+	{
+		temp = (uint16_t)data->temp_x10;
+	}
+
 	USART1_SendString("Temp: ");
-	USART1_SendUInt(temp_int);
+	if (neg)
+	{
+		USART1_SendChar('-');
+	}
+	USART1_SendUInt((uint8_t)(temp / 10u));
 	USART1_SendChar('.');
-	USART1_SendChar((char)('0' + temp_dec % 10u));
+	USART1_SendChar((char)('0' + temp % 10u));
 	USART1_SendString(" C  Humi: ");
-	USART1_SendUInt(humi_int);
+	USART1_SendUInt((uint8_t)(humi / 10u));
 	USART1_SendChar('.');
-	USART1_SendChar((char)('0' + humi_dec % 10u));
+	USART1_SendChar((char)('0' + humi % 10u));
 	USART1_SendString(" %RH\r\n");
+}
+
+/**
+  * @brief  读取失败时输出错误码和原始 5 字节
+  */
+static void DHT_ReportError(uint8_t code, const uint8_t raw[5])
+{
+	uint8_t i;
+
+	USART1_SendString("DHT read error, code=");
+	USART1_SendUInt(code);
+	USART1_SendString(" RAW:");
+
+	for (i = 0u; i < 5u; i++)
+	{
+		USART1_SendChar(' ');
+		USART1_SendHexByte(raw[i]);
+	}
+
+	USART1_SendString("\r\n");
 }
 
 /**
@@ -523,12 +623,12 @@ static void CMD_Apply(char ch)
 
 int main(void)
 {
-	uint8_t  humi_int = 0u, humi_dec = 0u;
-	uint8_t  temp_int = 0u, temp_dec = 0u;
+	DHT_Data dht;
+	uint8_t  raw[5] = {0};
 	uint8_t  ret;
 	uint32_t dht_tick;
 
-	/* SysTick 1ms 中断，供七色灯计时和串口命令去抖 */
+	/* SysTick 1ms 中断，供七色灯计时 */
 	SysTick_Config(SystemCoreClock / 1000u);
 
 	Delay_Init();
@@ -536,7 +636,7 @@ int main(void)
 	RGB_Init();
 	BEEP_Init();
 	USART1_Init();
-	DHT11_Init();               /* 内含 1s 上电稳定等待 */
+	DHT_Init();                 /* 内含 1s 上电稳定等待 */
 
 	RGB_Off();
 	BEEP_Set(0);
@@ -567,21 +667,19 @@ int main(void)
 			}
 		}
 
-		/* ---- 每秒读一次 DHT11，通过串口助手显示 ---- */
-		if ((g_tick_ms - dht_tick) >= DHT11_READ_MS)
+		/* ---- 每秒读一次温湿度，通过串口助手显示 ---- */
+		if ((g_tick_ms - dht_tick) >= DHT_READ_MS)
 		{
-			dht_tick += DHT11_READ_MS;
+			dht_tick += DHT_READ_MS;
 
-			ret = DHT11_Read(&humi_int, &humi_dec, &temp_int, &temp_dec);
+			ret = DHT_Read(&dht, raw);
 			if (ret == 0u)
 			{
-				DHT11_Report(humi_int, humi_dec, temp_int, temp_dec);
+				DHT_Report(&dht);
 			}
 			else
 			{
-				USART1_SendString("DHT11 read error, code=");
-				USART1_SendUInt(ret);
-				USART1_SendString("\r\n");
+				DHT_ReportError(ret, raw);
 			}
 		}
 	}
